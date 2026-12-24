@@ -6,7 +6,7 @@ Executa a busca de débitos e de boletos nos provedores. Só executa o fetcher e
 
 Na primeira entrega, os provedores são os dois simulados do teste técnico (Provedor A em JSON e Provedor B em XML). As fontes reais de cada estado (DETRAN, SEFAZ, bancos, WDAPI, scrapers) são melhoria futura (ver [Melhorias futuras](https://github.com/TicoSmartSolutions/mcp/blob/main/README.md#melhorias-futuras)).
 
-Arquitetura **planejada**: o repositório ainda está vazio. A visão global está no [AGENTS.md do mcp](https://github.com/TicoSmartSolutions/mcp/blob/main/AGENTS.md).
+O ponto de entrada é o `worker.py` (`python -m worker`), a raiz de composição: ele só liga as peças por injeção de dependência. Detalhes de mensagens, variáveis e execução estão no [README](README.md). A visão global está no [AGENTS.md do mcp](https://github.com/TicoSmartSolutions/mcp/blob/main/AGENTS.md).
 
 ## Responsabilidades
 
@@ -57,19 +57,21 @@ O teste usa dois provedores que devolvem os mesmos débitos em formatos diferent
 
 Protege o **provedor**: garante que não passamos da cota de chamadas que ele aceita. É diferente do rate limit do `api-gateway`, que protege os nossos serviços contra excesso de pedidos dos clientes, por IP e com contador no Redis.
 
-O orquestrador devolve o rate limit do fetcher, que vale para todos os pods deste serviço juntos. Cada pod divide o limite pelo número de pods e controla a sua parte em memória (token bucket, um "balde de fichas"), sem contador compartilhado. Se a parte do pod acabar, ele pede ao orquestrador o próximo fetcher da lista.
+O orquestrador devolve o rate limit do fetcher, que vale para todos os pods deste serviço juntos. Cada pod divide o limite pelo número de pods (arredondando para baixo, no mínimo 1) e controla a sua parte em memória, com uma **janela deslizante de 60 segundos** por fetcher, sem contador compartilhado. A chamada só é aceita se a janela dos últimos 60 s tiver menos chamadas que a parte do pod; assim, em qualquer intervalo de 60 s o pod nunca passa da sua parte, nem depois de ficar parado (não há "balde cheio" para gastar de uma vez). Se a parte do pod acabar, ele pede ao orquestrador o próximo fetcher da lista.
+
+**Categorias com limites diferentes:** a cota do parceiro é por provedor, então a janela é **uma por fetcher** e conta as chamadas de todas as categorias (consulta de débitos e boleto). O orquestrador pode configurar um limite diferente por categoria e fetcher, e recarregá-lo sem reiniciar. Cada chamada é aceita contra o **limite da sua própria categoria**, mas a contagem nunca é zerada: trocar ou alternar limites não libera chamadas extras. Ex.: com 10 chamadas de consulta (limite 120) na janela, uma chamada de boleto (limite 8) é recusada até a janela esvaziar abaixo de 8; já a consulta, com limite 120, continua sendo aceita.
 
 **Número de pods:** cada pod lê da variável `FETCH_STRATEGIES_REPLICAS` (padrão `1`) na subida. No Docker Compose é `1`, então o pod fica com o limite inteiro. Quem aumentar as réplicas (ex.: `docker compose up --scale`) precisa ajustar a variável junto.
 
 Exemplo: o Provedor A aceita **120 chamadas por minuto** e há **4 pods**.
 
 1. Cada pod fica com `120 / 4 = 30` chamadas por minuto.
-2. O balde de cada pod cabe 30 fichas, começa cheio e ganha uma ficha a cada 2 segundos.
-3. Cada chamada ao Provedor A gasta uma ficha, inclusive os retries.
-4. Num pico, o pod 1 gasta as 30 fichas em 20 segundos. Na 31ª consulta, ele não espera nem chama o Provedor A: pede o próximo fetcher ao orquestrador (ex.: Provedor B).
-5. Com o tempo as fichas voltam, e o pod 1 volta a usar o Provedor A.
+2. A janela de cada pod guarda o instante de cada chamada aceita nos últimos 60 segundos.
+3. Cada chamada ao Provedor A ocupa uma vaga da janela, inclusive os retries.
+4. Num pico, o pod 1 aceita 30 chamadas em 20 segundos. Na 31ª consulta, ele não espera nem chama o Provedor A: pede o próximo fetcher ao orquestrador (ex.: Provedor B).
+5. Cada vaga volta 60 segundos depois da chamada que a ocupou: aos 60 s a primeira chamada sai da janela e o pod volta a usar o Provedor A.
 
-Somados, os 4 pods nunca passam de 120 chamadas por minuto.
+Somados, os 4 pods nunca passam de 120 chamadas em qualquer intervalo de 60 segundos.
 
 **Limitação:** a divisão é fixa. Se o pod 1 estiver lotado e o pod 2 parado, o pod 1 vai para o Provedor B mesmo com cota sobrando no pod 2. E, se o número de pods mudar sem a variável acompanhar, a soma pode passar do limite (mais pods) ou desperdiçar cota (menos pods). A solução para produção (rate limit compartilhado no Redis) está em [Melhorias futuras](https://github.com/TicoSmartSolutions/mcp/blob/main/README.md#infraestrutura-e-entrega).
 
@@ -96,8 +98,16 @@ fetch-strategies/
 │   ├── provider_a/     # JSON: consulta e boleto (Adapter)
 │   ├── provider_b/     # XML: consulta e boleto (Adapter)
 │   └── registry        # Nome do fetcher → família (Factory)
-└── worker              # Consome as filas de consulta e de boleto
+└── worker.py           # Consome as filas de consulta e de boleto (raiz de composição)
 ```
+
+## Worker
+
+- Duas filas: `fetch-strategies.debts.search.requested` e `fetch-strategies.bills.requested`. Cada uma tem um consumidor (`DebtSearchConsumer` e `BillConsumer`) que valida a mensagem, monta o pedido, roda o workflow e publica o `completed`.
+- **Toda mensagem válida gera um `completed`**, inclusive nas falhas (`FAILED`, com as respostas brutas já recebidas). Mensagem fora do contrato e falha ao publicar devolvem a mensagem à fila, e depois do limite de entregas ela vai para a DLQ.
+- A consulta e o boleto compartilham o registro de famílias e as janelas de rate limit do pod, porque a cota do provedor é uma só.
+- Sem estado e sem banco: a idempotência vem do `event_id` do `completed`, derivado do `event_id` do pedido, que o consumidor (`debts-search-api` ou `payments-api`) descarta quando repetido.
+- O `traceparent` da mensagem recebida vale para os logs, as chamadas HTTP e os eventos publicados.
 
 ## Padrões
 
